@@ -1,5 +1,5 @@
 // *****************************************************************************
-// ** XPA125B Controller for IC-705 via Bluetooth CI-V                      **
+// ** XPA125B Controller for IC-705 via Bluetooth CI-V                        **
 // **                                                                         **
 // ** Functionality:                                                          **
 // ** - Uses Pin 34 Input (e.g., foot pedal) to control Radio PTT via         **
@@ -9,7 +9,7 @@
 // ** - Uses Radio Frequency (polled via CI-V 03) to control Band DAC Output  **
 // **   on Pin 25 for automatic band switching on the XPA125B amplifier.      **
 // **                                                                         **
-// ** Version: 1.11.2                                                         **
+// ** Version: 1.11.3                                                         **
 // *****************************************************************************
 
 //#include <ArduinoJson.h>      // Although included, JSON parsing isn't actively used. Kept for potential future features.
