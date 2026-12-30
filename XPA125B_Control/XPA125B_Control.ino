@@ -1,5 +1,5 @@
 // *****************************************************************************
-// ** XPA125B Controller for IC-705 via Bluetooth CI-V                      **
+// ** XPA125B Controller for IC-705 via Bluetooth CI-V                        **
 // **                                                                         **
 // ** Functionality:                                                          **
 // ** - Uses Pin 34 Input (e.g., foot pedal) to control Radio PTT via         **
@@ -9,10 +9,10 @@
 // ** - Uses Radio Frequency (polled via CI-V 03) to control Band DAC Output  **
 // **   on Pin 25 for automatic band switching on the XPA125B amplifier.      **
 // **                                                                         **
-// ** Version: 1.11.2                                                         **
+// ** Version: 1.11.3                                                         **
 // *****************************************************************************
 
-#include <ArduinoJson.h>      // Although included, JSON parsing isn't actively used. Kept for potential future features.
+//#include <ArduinoJson.h>      // Although included, JSON parsing isn't actively used. Kept for potential future features.
 #include "BluetoothSerial.h"  // For ESP32 Bluetooth Classic Serial Profile
 #include <Regexp.h>           // For basic pattern matching (used for frequency validation)
 
@@ -28,6 +28,7 @@ int serial_baud = 115200; // Baud rate for USB Serial Monitor/Commands
 bool CIV_DEBUG = false;   // Enable detailed CI-V parsing debug output via Serial
 
 // Amplifier PTT Control
+bool amp_ptt_supported = true;  // Some ESP32 modules don't support setting an internal pull-up resistor on input only pins
 int tx_to_rx_delay = 0;   // TX->RX delay for Amplifier PTT OFF (ms). Add delay if needed for amp sequencing.
 int tx_limit = 300;       // Amplifier TX safety timer limit (seconds). 0 to disable.
 int tx_block_time = 60;   // Amplifier TX block duration after limit is reached (seconds).
@@ -46,17 +47,19 @@ const int civ_freq_poll_interval = 300;   // How often to ask Radio for Frequenc
 // --- Pin Definitions ---
 const int ptt_amp_pin = 26;    // GPIO Output to Amplifier PTT Relay (Active HIGH = TX)
 const int dac_band_pin = 25;   // GPIO DAC Output (DAC Channel 1 on most ESP32s) for Band Voltage
-const int ptt_input_pin = 34; // GPIO Input (Input Only) for external PTT Request (LOW = Request TX)
+const int ptt_input_pin = 34 ; // GPIO Input (Input Only) for external PTT Request (LOW = Request TX)
 
 // --- CI-V Constants ---
-const byte CIV_PREAMBLE = 0xFE;             // CI-V message start
-const byte CIV_EOM = 0xFD;                  // CI-V message end
-const byte CIV_RADIO_ADDR = 0xA4;           // Default IC-705 CI-V address
-const byte CIV_CONTROLLER_ADDR = 0xE0;      // Default controller CI-V address (can often be E0)
-const byte CIV_CMD_READ_FREQ = 0x03;        // CI-V command to read frequency
-const byte CIV_CMD_SET_FREQ = 0x00;         // CI-V command used for frequency transceive/response
-const byte CIV_CMD_TRANSCEIVER_STATUS = 0x1C; // CI-V command ID for Read/Set TX/RX status
-const byte CIV_SUBCMD_READ_STATUS = 0x00;     // CI-V subcommand for Reading TX/RX status (used for both read and set with data byte)
+const byte CIV_PREAMBLE = 0xFE;                // CI-V message start
+const byte CIV_EOM = 0xFD;                     // CI-V message end
+const byte CIV_RADIO_ADDR = 0xA4;              // Default IC-705 CI-V address
+const byte CIV_CONTROLLER_ADDR = 0xE0;         // Default controller CI-V address (can often be E0)
+const byte CIV_CMD_READ_FREQ = 0x03;           // CI-V command to read frequency
+const byte CIV_CMD_SET_FREQ = 0x00;            // CI-V command used for frequency transceive/response
+const byte CIV_CMD_TRANSCEIVER_STATUS = 0x1C;  // CI-V command ID for Read/Set TX/RX status
+const byte CIV_SUBCMD_READ_STATUS = 0x00;      // CI-V subcommand for Reading TX/RX status (used for both read and set with data byte)
+//TODO - add CIV_CMD_READ_RFGAIN & CIV_CMD_SET_RFGAIN, should not exceed 5 watts. 
+//TODO - Need to know if we're on external power and need to limit RFGAIN to 50%
 
 // --- Global Objects ---
 BluetoothSerial BTserial; // Bluetooth Serial object
@@ -69,14 +72,14 @@ int current_band = 0;      // Currently selected band (0 = None/Unknown)
 int previous_band = 0;     // Previous band (used for change detection)
 
 // Amplifier TX Timing & State
-unsigned long current_tx_millis = 0; // Timestamp for TX duration calculation
-unsigned long tx_start_millis = 0;   // Timestamp when Amp TX started
-int tx_seconds_true = 0;   // Total seconds Amp has been continuously transmitting
-bool is_transmitting = false; // Tracks Amplifier PTT output state (Pin 26 HIGH = true)
-unsigned long current_block_millis = 0;    // Timestamp for block duration calculation
-unsigned long tx_block_start_millis = 0; // Timestamp when TX block started
-int tx_block_seconds_remaining = 0; // Countdown for TX block
-bool tx_blocked = false;    // Flag indicating Amplifier TX is currently blocked by safety timer
+unsigned long current_tx_millis = 0;      // Timestamp for TX duration calculation
+unsigned long tx_start_millis = 0;        // Timestamp when Amp TX started
+int tx_seconds_true = 0;                  // Total seconds Amp has been continuously transmitting
+bool is_transmitting = false;             // Tracks Amplifier PTT output state (Pin 26 HIGH = true)
+unsigned long current_block_millis = 0;   // Timestamp for block duration calculation
+unsigned long tx_block_start_millis = 0;  // Timestamp when TX block started
+int tx_block_seconds_remaining = 0;       // Countdown for TX block
+bool tx_blocked = false;                  // Flag indicating Amplifier TX is currently blocked by safety timer
 
 // PTT Input Pin State (Pin 34)
 unsigned long last_debounce_time = 0;     // Timestamp for debounce logic
@@ -84,7 +87,7 @@ bool last_pin34_state = HIGH;             // Debounced state of Pin 34 (HIGH = R
 volatile bool current_pin34_state = HIGH; // Raw state from ISR (volatile because it's modified by ISR)
 
 // Radio State Info (from CI-V polling)
-String frequency = "0";         // Current frequency string (e.g., "14074000")
+String frequency = "0";          // Current frequency string (e.g., "14074000")
 String previous_frequency = "0"; // Previous frequency string
 
 // CI-V Communication Buffering
@@ -102,9 +105,9 @@ void setBand(String band);
 void setFreq(String freq);
 void send_civ_ptt_request();
 void send_civ_freq_request();
-void send_civ_set_ptt(bool tx_on); // Sends CI-V command to set Radio TX/RX state
+void send_civ_set_ptt(bool tx_on);                     // Sends CI-V command to set Radio TX/RX state
 void printTimestamp();
-void IRAM_ATTR handlePTTInterrupt(); // Interrupt Service Routine for Pin 34
+void IRAM_ATTR handlePTTInterrupt();                   // Interrupt Service Routine for Pin 34
 void processSerial(String commandLine);
 bool regexMatch(const char *value, const char *regex); // Helper for regex matching
 
@@ -143,7 +146,11 @@ void printTimestamp()
 // Interrupt Service Routine for PTT Input Pin 34
 // Reads the pin state and stores it in a volatile variable. Keep this FAST.
 void IRAM_ATTR handlePTTInterrupt() {
-    current_pin34_state = digitalRead(ptt_input_pin);
+    // there is probably a better way to approach turning off external ptt switch support
+    //    when it was omitted and input pin doesn't support internal pull-up
+    if ( amp_ptt_supported == true ) {
+      current_pin34_state = digitalRead(ptt_input_pin);
+    }
 }
 
 // Simple regex matching helper
@@ -294,7 +301,7 @@ void setFreq(String freq)
     if (freq == frequency && freq != "0") return;
 
     previous_frequency = frequency; // Store old frequency
-    frequency = freq;             // Update current frequency
+    frequency = freq;               // Update current frequency
     if (CIV_DEBUG) { printTimestamp(); Serial.print("Processing Freq: "); Serial.println(frequency); }
 
     // If frequency is "0", turn off band voltage and exit
@@ -363,6 +370,10 @@ void send_civ_freq_request() {
 // Send CI-V Command to Set Radio PTT Status (TX ON or TX OFF) using 1C 00 + data
 // This command directly tells the radio to go into TX or RX.
 void send_civ_set_ptt(bool tx_on) {
+    if ( tx_on == true && amp_ptt_supported == false ) {
+      Serial.print("Support for external PTT switch is disabled, not sending TX on request to the transceiver");
+      return;
+    }
     if (!BTserial.hasClient()) return; // Don't send if no BT client connected
     byte ptt_data = tx_on ? 0x01 : 0x00; // Data byte: 01 = TX, 00 = RX
     // Command: FE FE A4 E0 1C 00 <data> FD
@@ -380,12 +391,12 @@ void send_civ_set_ptt(bool tx_on) {
 
 // --- Serial Command Processor (for USB Serial Monitor) ---
 void processSerial(String commandLine) {
-  commandLine.trim(); // Remove leading/trailing whitespace
+  commandLine.trim();                    // Remove leading/trailing whitespace
   if (commandLine.length() == 0) return; // Ignore empty commands
 
   String command = getValue(commandLine, ' ', 0); // Get the first word as the command
   String value = getValue(commandLine, ' ', 1);   // Get the second word as the value
-  command.toLowerCase(); // Make command case-insensitive
+  command.toLowerCase();                          // Make command case-insensitive
 
   printTimestamp(); Serial.print("Serial Cmd Received: '"); Serial.print(command);
   if (value.length() > 0) { Serial.print("' Value: '"); Serial.print(value); }
@@ -399,10 +410,21 @@ void processSerial(String commandLine) {
   else if (command == "status") {
       printTimestamp(); Serial.println("--- STATUS ---");
       Serial.print(" BT Client: "); Serial.println(BTserial.hasClient() ? "Connected" : "Disconnected");
-      Serial.print(" PTT Input (Pin "); Serial.print(ptt_input_pin); Serial.print(") Request: "); Serial.println(last_pin34_state == LOW ? "TX (LOW)" : "RX (HIGH)");
+      Serial.print(" PTT Input (Pin "); Serial.print(ptt_input_pin); 
+      if ( amp_ptt_supported == true ) {
+        Serial.print(") Request: "); Serial.println(last_pin34_state == LOW ? "TX (LOW)" : "RX (HIGH)");
+      } else {
+        Serial.print(") is disabled");
+      }
+      Serial.println("");
       Serial.print(" Radio Freq: "); Serial.print(frequency); Serial.print(" Hz | Band: ");
-          if (current_band != 0) { Serial.print(current_band); Serial.print("m"); } else { Serial.print("N/A"); }
-          Serial.println();
+      if (current_band != 0) {
+        int actualDACValue = analogRead(dac_band_pin);
+        Serial.print(current_band); Serial.print("m - current DAC ping value: "); Serial.print(actualDACValue);
+      } else {
+         Serial.print("N/A");
+      }
+      Serial.println();
       Serial.print(" Amplifier PTT (Pin "); Serial.print(ptt_amp_pin); Serial.print("): "); Serial.print(is_transmitting ? "TX (HIGH)" : "RX (LOW)");
       if (is_transmitting) { Serial.print(" | Amp TX Time: "); Serial.print(tx_seconds_true); Serial.print("s"); }
       if (tx_blocked) { Serial.print(" | TX BLOCKED (Rem: "); Serial.print(tx_block_seconds_remaining); Serial.print("s)"); }
@@ -419,6 +441,18 @@ void processSerial(String commandLine) {
       }
       printTimestamp(); Serial.print("CI-V Debug changed to: "); Serial.println(CIV_DEBUG ? "ON" : "OFF");
   }
+  // remind us of our options
+  else if (command == "help") {
+        Serial.println("Available commands:");
+        Serial.println("  status - check current controller status info");
+        Serial.println("  setcivdebug [true|false]- set CI-V debugging status");
+        Serial.println("  reboot - restart the ESP32");
+        Serial.println("  restart - alias for 'reboot'");
+        Serial.println("  help - list of supported commands");
+        Serial.print("\nController has been running: ");
+        printTimestamp();
+        Serial.println("");
+  }
   // Add other commands here if needed
   else {
     printTimestamp(); Serial.print("Unknown command: '"); Serial.print(command); Serial.println("'. Type 'status' for info.");
@@ -432,6 +466,7 @@ void setup(void)
 
     Serial.begin(serial_baud);
     delay(500); // Wait for Serial monitor to connect
+    Serial.setDebugOutput(true); // try to reduce the verbosity sent by the esp32 itself, other
     Serial.println("\n\n=======================================");
     Serial.print(" Booting XPA125B Controller (v"); Serial.print("1.11.2"); Serial.println(")");
     Serial.println("=======================================");
@@ -458,6 +493,15 @@ void setup(void)
     printTimestamp(); Serial.print("PTT Input (Pin "); Serial.print(ptt_input_pin); Serial.print(") initial state: ");
     Serial.println(current_pin34_state == LOW ? "LOW (Request TX)" : "HIGH (Request RX)");
 
+    // safety check - ensure that if ptt is present it's not stuck on send, or if not present that internal pull-up is functioning
+    if ( current_pin34_state == LOW ) {
+        amp_ptt_supported = false;
+        current_pin34_state = HIGH;   // set to HIGH for clarity that we want this pin in RX mode, vs just ignoring it
+        last_pin34_state = current_pin34_state;
+        Serial.println("  WARNING - either external PTT switch was activated at boot or setting internal pull-up failed");
+        Serial.println("  INFO - disabling external PTT switch support");
+    }
+
     // Start Bluetooth Serial
     printTimestamp(); Serial.print("Starting Bluetooth SPP: '"); Serial.print(bluetooth_device_name); Serial.println("'");
     if (!BTserial.begin(bluetooth_device_name)) {
@@ -471,8 +515,19 @@ void setup(void)
 
     // Print initial status summary
     Serial.println("--- Initial State ---");
-    Serial.print(" PTT Input Request (Pin "); Serial.print(ptt_input_pin); Serial.print("): "); Serial.println(last_pin34_state == LOW ? "TX" : "RX");
-    Serial.print(" Band DAC (Pin "); Serial.print(dac_band_pin); Serial.print("): "); Serial.print(current_band); if (current_band !=0) Serial.print("m"); else Serial.print("N/A"); Serial.println();
+    Serial.print(" PTT Input Request (Pin "); Serial.print(ptt_input_pin);
+    if ( amp_ptt_supported == true ) {
+      Serial.print("): "); Serial.println(last_pin34_state == LOW ? "TX" : "RX");
+    } else {
+      Serial.println(") - N/A - polling is disabled");
+    }
+    Serial.print(" Band DAC (Pin "); Serial.print(dac_band_pin); Serial.print("): "); Serial.print(current_band);
+    if ( current_band != 0 ) {
+      Serial.print("m");
+    } else {
+      Serial.print(" N/A");
+    }
+    Serial.println();
     Serial.print(" Amplifier PTT (Pin "); Serial.print(ptt_amp_pin); Serial.print("): "); Serial.println(is_transmitting ? "TX" : "RX");
     Serial.println("---------------------");
 
@@ -506,13 +561,17 @@ void loop(void)
     // and if the debounced state changes, sends a CI-V command to the radio
     // to set its TX/RX state accordingly.
     bool pin34_state_now;
-    noInterrupts(); // Atomically read volatile variable modified by ISR
-    pin34_state_now = current_pin34_state;
-    interrupts();
+    if ( amp_ptt_supported == true ) {
+      noInterrupts(); // Atomically read volatile variable modified by ISR
+      pin34_state_now = current_pin34_state;
+      interrupts();
+    } else {
+        pin34_state_now == current_pin34_state;
+    }
 
     // Simple Debounce Logic:
     // Check if the raw state read now is different from the last *debounced* state
-    if (pin34_state_now != last_pin34_state) {
+    if ( amp_ptt_supported == true && pin34_state_now != last_pin34_state) {
         // If it's different, check if enough time has passed since the last *raw* state change
         if ((millis() - last_debounce_time) >= debounce_delay) {
             // Debounce time has passed, the state is considered stable.
@@ -535,6 +594,7 @@ void loop(void)
     // Update the debounce timer reference point *whenever* the raw state changes.
     // This ensures the debounce timer starts from the last detected transition.
     static bool last_raw_pin34_state_tracker = HIGH; // Track the raw state to reset timer only on change
+    if ( amp_ptt_supported == false ) { last_raw_pin34_state_tracker == pin34_state_now; }
     if (pin34_state_now != last_raw_pin34_state_tracker) {
         last_debounce_time = millis(); // Reset debounce timer
         last_raw_pin34_state_tracker = pin34_state_now; // Update tracker
